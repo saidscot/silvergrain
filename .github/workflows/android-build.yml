@@ -87,26 +87,99 @@ jobs:
         run: |
           set -euo pipefail
           APK="app/build/outputs/apk/debug/app-debug.apk"
-          test -f "$APK"
+          FAILED=0
 
+          echo "=== [1/6] Checking Debug APK Existence ==="
+          if [ -f "$APK" ]; then
+            echo "PASS: Debug APK exists at $APK"
+          else
+            echo "::error::FAIL [1/6]: Debug APK not found at $APK"
+            exit 1
+          fi
+
+          echo "=== [2/6] Checking Debug APK Size ==="
           SIZE=$(stat -c%s "$APK")
           echo "Debug APK Size: ${SIZE} bytes"
-          test "$SIZE" -gt 102400
+          if [ "$SIZE" -gt 102400 ]; then
+            echo "PASS: APK size (${SIZE} bytes) exceeds 102400 bytes"
+          else
+            echo "::error::FAIL [2/6]: APK size (${SIZE} bytes) is unexpectedly small (<= 102400 bytes)"
+            FAILED=1
+          fi
 
+          echo "=== [3/6] Resolving Android SDK Build-Tools 35.0.0 ==="
           SDK_ROOT="${ANDROID_HOME:-${ANDROID_SDK_ROOT:-}}"
-          test -n "$SDK_ROOT"
-          BUILD_TOOLS=$(ls -d "$SDK_ROOT"/build-tools/* | sort -V | tail -n 1)
+          if [ -z "$SDK_ROOT" ]; then
+            echo "::error::FAIL [3/6]: Neither ANDROID_HOME nor ANDROID_SDK_ROOT is set"
+            exit 1
+          fi
+
+          if [ -d "$SDK_ROOT/build-tools/35.0.0" ]; then
+            BUILD_TOOLS="$SDK_ROOT/build-tools/35.0.0"
+          else
+            BUILD_TOOLS=$(ls -d "$SDK_ROOT"/build-tools/* | sort -V | tail -n 1)
+          fi
           AAPT2="$BUILD_TOOLS/aapt2"
           APKSIGNER="$BUILD_TOOLS/apksigner"
+          echo "Resolved BUILD_TOOLS: $BUILD_TOOLS"
+          echo "Using AAPT2: $AAPT2"
+          echo "Using APKSIGNER: $APKSIGNER"
+          java -version
+
+          if [ ! -x "$AAPT2" ]; then
+            echo "::error::FAIL [3/6]: aapt2 is missing or not executable at $AAPT2"
+            exit 1
+          fi
+          if [ ! -x "$APKSIGNER" ]; then
+            echo "::error::FAIL [3/6]: apksigner is missing or not executable at $APKSIGNER"
+            exit 1
+          fi
 
           BADGING=$("$AAPT2" dump badging "$APK")
-          head -n 5 <<< "$BADGING"
+          echo "--- aapt2 dump badging (first 10 lines) ---"
+          head -n 10 <<< "$BADGING"
+          echo "-------------------------------------------"
 
-          grep -q "package: name='com.silvergrain.studio'" <<< "$BADGING"
-          grep -q "sdkVersion:'21'" <<< "$BADGING"
-          grep -q "targetSdkVersion:'35'" <<< "$BADGING"
+          echo "=== [4/6] Verifying Package ID ==="
+          if grep -Fq "package: name='com.silvergrain.studio'" <<< "$BADGING"; then
+            echo "PASS: Package ID matches com.silvergrain.studio"
+          else
+            echo "::error::FAIL [4/6]: Expected package name 'com.silvergrain.studio' not found in badging output"
+            grep -E "^package:" <<< "$BADGING" || true
+            FAILED=1
+          fi
 
-          "$APKSIGNER" verify --verbose "$APK"
+          echo "=== [5/6] Verifying SDK Metadata (minSdk=21, targetSdk=35) ==="
+          if grep -Eq "(^|[[:space:]])sdkVersion:'21'([[:space:]]|$)" <<< "$BADGING"; then
+            echo "PASS: minSdkVersion matches 21 (sdkVersion:'21')"
+          else
+            echo "::error::FAIL [5/6]: Expected minSdkVersion 21 (sdkVersion:'21') not found in badging output"
+            grep -E "sdkVersion" <<< "$BADGING" || true
+            FAILED=1
+          fi
+
+          if grep -Eq "(^|[[:space:]])targetSdkVersion:'35'([[:space:]]|$)" <<< "$BADGING"; then
+            echo "PASS: targetSdkVersion matches 35 (targetSdkVersion:'35')"
+          else
+            echo "::error::FAIL [5/6]: Expected targetSdkVersion 35 (targetSdkVersion:'35') not found in badging output"
+            grep -E "targetSdkVersion" <<< "$BADGING" || true
+            FAILED=1
+          fi
+
+          echo "=== [6/6] Verifying Debug APK Signature (apksigner verify --verbose --print-certs) ==="
+          if "$APKSIGNER" verify --verbose --print-certs "$APK"; then
+            echo "PASS: Debug APK signature verified successfully"
+          else
+            APKSIGNER_EXIT=$?
+            echo "::error::FAIL [6/6]: apksigner verify failed with exit code ${APKSIGNER_EXIT}"
+            FAILED=1
+          fi
+
+          if [ "$FAILED" -ne 0 ]; then
+            echo "::error::One or more Debug APK verification checks failed (see FAIL messages above)."
+            exit 1
+          fi
+          echo "ALL 6 DEBUG APK VERIFICATION CHECKS PASSED."
 
       - name: Upload Debug APK Artifact
         uses: actions/upload-artifact@v4
