@@ -1,0 +1,2 @@
+-keep class com.silvergrain.studio.** { *; }
+-dontwarn androidx.camera.**

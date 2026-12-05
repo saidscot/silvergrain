@@ -1,0 +1,6 @@
+{
+  "name": "Silvergrain Studio",
+  "description": "Offline-first professional photography studio, manual GPU camera, real-time lens filters, parametric presets, and non-destructive darkroom editor.",
+  "requestFramePermissions": ["camera"],
+  "majorCapabilities": []
+}

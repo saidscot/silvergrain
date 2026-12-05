@@ -1,0 +1,129 @@
+name: Silvergrain Studio CI/CD (Web + Android Debug APK)
+
+on:
+  push:
+    branches: [ main, master ]
+  pull_request:
+    branches: [ main, master ]
+  workflow_dispatch:
+
+jobs:
+  # ============================================================================
+  # JOB 1: Web Studio Verification & 500-Filter Validation (Bun + Node 22)
+  # ============================================================================
+  web-and-filter-audit:
+    name: Web Build & 500-Filter Validation
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout Repository
+        uses: actions/checkout@v4
+
+      - name: Set up Node.js 22 (Vite 8 compatible)
+        uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+
+      - name: Set up Bun
+        uses: oven-sh/setup-bun@v2
+
+      - name: Install Dependencies (Bun frozen lockfile)
+        run: bun install --frozen-lockfile
+
+      - name: Run 500+ Filter Registry Validation & Search Benchmark
+        run: bunx tsx scripts/validate-filters.ts
+
+      - name: TypeScript Lint & Production Web Build
+        run: |
+          bun run lint
+          bun run build
+
+  # ============================================================================
+  # JOB 2: Android Compile, Unit Tests, Lint & Debug APK Verification
+  # ============================================================================
+  android-debug-and-verify:
+    name: Android Compile, Tests, Lint & Debug APK Verification
+    runs-on: ubuntu-latest
+    needs: web-and-filter-audit
+    defaults:
+      run:
+        working-directory: android-project
+    steps:
+      - name: Checkout Repository
+        uses: actions/checkout@v4
+
+      - name: Set up JDK 17 (Temurin)
+        uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '17'
+
+      - name: Set up Android SDK
+        uses: android-actions/setup-android@v3
+
+      - name: Install Android SDK Platform 35 & Build Tools 35.0.0
+        run: |
+          set -euo pipefail
+          yes | sdkmanager --licenses >/dev/null || true
+          sdkmanager "platforms;android-35" "build-tools;35.0.0"
+
+      - name: Set up Gradle 8.9
+        uses: gradle/actions/setup-gradle@v4
+        with:
+          gradle-version: '8.9'
+
+      - name: Verify Gradle 8.9 Environment
+        run: gradle --version
+
+      - name: Compile Kotlin Sources (All Android Modules)
+        run: gradle compileDebugKotlin --stacktrace --no-daemon
+
+      - name: Execute Android Unit Tests
+        run: gradle testDebugUnitTest --stacktrace --no-daemon
+
+      - name: Run Android Lint
+        run: gradle :app:lintDebug --stacktrace --no-daemon
+
+      - name: Assemble Debug APK
+        run: gradle :app:assembleDebug --stacktrace --no-daemon
+
+      - name: Verify Debug APK Integrity & Metadata
+        run: |
+          set -euo pipefail
+          APK="app/build/outputs/apk/debug/app-debug.apk"
+          test -f "$APK"
+
+          SIZE=$(stat -c%s "$APK")
+          echo "Debug APK Size: ${SIZE} bytes"
+          test "$SIZE" -gt 102400
+
+          SDK_ROOT="${ANDROID_HOME:-${ANDROID_SDK_ROOT:-}}"
+          test -n "$SDK_ROOT"
+          BUILD_TOOLS=$(ls -d "$SDK_ROOT"/build-tools/* | sort -V | tail -n 1)
+          AAPT2="$BUILD_TOOLS/aapt2"
+          APKSIGNER="$BUILD_TOOLS/apksigner"
+
+          BADGING=$("$AAPT2" dump badging "$APK")
+          head -n 5 <<< "$BADGING"
+
+          grep -q "package: name='com.silvergrain.studio'" <<< "$BADGING"
+          grep -q "sdkVersion:'21'" <<< "$BADGING"
+          grep -q "targetSdkVersion:'35'" <<< "$BADGING"
+
+          "$APKSIGNER" verify --verbose "$APK"
+
+      - name: Upload Debug APK Artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: silvergrain-debug-apk
+          path: android-project/app/build/outputs/apk/debug/app-debug.apk
+          if-no-files-found: error
+
+      - name: Upload Diagnostic Reports on Failure
+        if: failure()
+        uses: actions/upload-artifact@v4
+        with:
+          name: silvergrain-android-diagnostic-reports
+          path: |
+            android-project/app/build/reports/lint-results-debug.html
+            android-project/**/build/reports/tests/testDebugUnitTest/
+          if-no-files-found: ignore
