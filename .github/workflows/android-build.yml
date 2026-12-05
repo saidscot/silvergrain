@@ -150,11 +150,11 @@ jobs:
           fi
 
           echo "=== [5/6] Verifying SDK Metadata (minSdk=21, targetSdk=35) ==="
-          if grep -Eq "(^|[[:space:]])sdkVersion:'21'([[:space:]]|$)" <<< "$BADGING"; then
-            echo "PASS: minSdkVersion matches 21 (sdkVersion:'21')"
+          if grep -Eq "(^|[[:space:]])minSdkVersion:'21'([[:space:]]|$)" <<< "$BADGING"; then
+            echo "PASS: minSdkVersion matches 21 (minSdkVersion:'21')"
           else
-            echo "::error::FAIL [5/6]: Expected minSdkVersion 21 (sdkVersion:'21') not found in badging output"
-            grep -E "sdkVersion" <<< "$BADGING" || true
+            echo "::error::FAIL [5/6]: Expected minSdkVersion 21 (minSdkVersion:'21') not found in badging output"
+            grep -E "minSdkVersion|sdkVersion" <<< "$BADGING" || true
             FAILED=1
           fi
 
