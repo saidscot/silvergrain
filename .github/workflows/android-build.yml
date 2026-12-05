@@ -1,4 +1,4 @@
-name: Silvergrain Studio CI/CD (Web + Android Debug APK)
+name: Silvergrain Studio CI/CD (Web + Android Debug & Release APKs)
 
 on:
   push:
@@ -38,10 +38,10 @@ jobs:
           bun run build
 
   # ============================================================================
-  # JOB 2: Android Compile, Unit Tests, Lint & Debug APK Verification
+  # JOB 2: Android Compile, Unit Tests, Lint, Debug & Release APK Verification
   # ============================================================================
   android-debug-and-verify:
-    name: Android Compile, Tests, Lint & Debug APK Verification
+    name: Android Compile, Tests, Lint, Debug & Release APK Verification
     runs-on: ubuntu-latest
     needs: web-and-filter-audit
     defaults:
@@ -187,6 +187,208 @@ jobs:
           name: silvergrain-debug-apk
           path: android-project/app/build/outputs/apk/debug/app-debug.apk
           if-no-files-found: error
+
+      - name: Configure Release Signing (If Secrets Available)
+        id: release-signing
+        env:
+          ANDROID_KEYSTORE_BASE64: ${{ secrets.ANDROID_KEYSTORE_BASE64 }}
+          ANDROID_KEYSTORE_PASSWORD: ${{ secrets.ANDROID_KEYSTORE_PASSWORD }}
+          ANDROID_KEY_ALIAS: ${{ secrets.ANDROID_KEY_ALIAS }}
+          ANDROID_KEY_PASSWORD: ${{ secrets.ANDROID_KEY_PASSWORD }}
+        run: |
+          set -euo pipefail
+          PRESENT=0
+          MISSING_NAMES=()
+
+          if [ -n "${ANDROID_KEYSTORE_BASE64:-}" ]; then PRESENT=$((PRESENT + 1)); else MISSING_NAMES+=("ANDROID_KEYSTORE_BASE64"); fi
+          if [ -n "${ANDROID_KEYSTORE_PASSWORD:-}" ]; then PRESENT=$((PRESENT + 1)); else MISSING_NAMES+=("ANDROID_KEYSTORE_PASSWORD"); fi
+          if [ -n "${ANDROID_KEY_ALIAS:-}" ]; then PRESENT=$((PRESENT + 1)); else MISSING_NAMES+=("ANDROID_KEY_ALIAS"); fi
+          if [ -n "${ANDROID_KEY_PASSWORD:-}" ]; then PRESENT=$((PRESENT + 1)); else MISSING_NAMES+=("ANDROID_KEY_PASSWORD"); fi
+
+          if [ "$PRESENT" -eq 4 ]; then
+            KEYSTORE_PATH="${RUNNER_TEMP}/silvergrain-release.keystore"
+            printf '%s' "$ANDROID_KEYSTORE_BASE64" | tr -d '[:space:]' | base64 --decode > "$KEYSTORE_PATH"
+            chmod 600 "$KEYSTORE_PATH"
+            if [ ! -s "$KEYSTORE_PATH" ]; then
+              echo "::error::Decoded release keystore file is empty."
+              rm -f "$KEYSTORE_PATH"
+              exit 1
+            fi
+            echo "signed=true" >> "$GITHUB_OUTPUT"
+            echo "keystore_path=$KEYSTORE_PATH" >> "$GITHUB_OUTPUT"
+            echo "Release Signing Status: SIGNED (GitHub release signing secrets are configured)."
+          elif [ "$PRESENT" -eq 0 ]; then
+            echo "signed=false" >> "$GITHUB_OUTPUT"
+            echo "keystore_path=" >> "$GITHUB_OUTPUT"
+            echo "Release Signing Status: UNSIGNED (release signing secrets are not configured; assembleRelease will build an unsigned APK)."
+          else
+            echo "::error::Partial release signing secrets detected (${PRESENT}/4 set). Missing: ${MISSING_NAMES[*]}. Configure all four secrets or remove partial values."
+            exit 1
+          fi
+
+      - name: Assemble Release APK
+        env:
+          ANDROID_RELEASE_STORE_FILE: ${{ steps.release-signing.outputs.keystore_path }}
+          ANDROID_RELEASE_STORE_PASSWORD: ${{ secrets.ANDROID_KEYSTORE_PASSWORD }}
+          ANDROID_RELEASE_KEY_ALIAS: ${{ secrets.ANDROID_KEY_ALIAS }}
+          ANDROID_RELEASE_KEY_PASSWORD: ${{ secrets.ANDROID_KEY_PASSWORD }}
+        run: gradle :app:assembleRelease --stacktrace --no-daemon
+
+      - name: Verify Release APK Integrity, Metadata & Signing Status
+        id: verify-release
+        env:
+          RELEASE_SIGNED: ${{ steps.release-signing.outputs.signed }}
+        run: |
+          set -euo pipefail
+          FAILED=0
+
+          if [ "${RELEASE_SIGNED:-false}" = "true" ]; then
+            APK="app/build/outputs/apk/release/app-release.apk"
+            SIGNING_LABEL="SIGNED"
+          else
+            APK="app/build/outputs/apk/release/app-release-unsigned.apk"
+            SIGNING_LABEL="UNSIGNED"
+          fi
+
+          echo "Release Signing Status: ${SIGNING_LABEL}"
+          echo "Expected Release APK Path: ${APK}"
+
+          echo "=== [1/7] Checking Release APK Existence ==="
+          if [ -f "$APK" ]; then
+            echo "PASS: Release APK exists at $APK"
+          else
+            echo "::error::FAIL [1/7]: Expected ${SIGNING_LABEL} Release APK not found at $APK"
+            ls -la app/build/outputs/apk/release/ 2>/dev/null || true
+            exit 1
+          fi
+
+          echo "=== [2/7] Checking Release APK Size ==="
+          SIZE=$(stat -c%s "$APK")
+          echo "Release APK Size: ${SIZE} bytes"
+          if [ "$SIZE" -gt 102400 ]; then
+            echo "PASS: Release APK size (${SIZE} bytes) exceeds 102400 bytes"
+          else
+            echo "::error::FAIL [2/7]: Release APK size (${SIZE} bytes) is unexpectedly small (<= 102400 bytes)"
+            FAILED=1
+          fi
+
+          echo "=== [3/7] Resolving Android SDK Build-Tools 35.0.0 ==="
+          SDK_ROOT="${ANDROID_HOME:-${ANDROID_SDK_ROOT:-}}"
+          if [ -z "$SDK_ROOT" ]; then
+            echo "::error::FAIL [3/7]: Neither ANDROID_HOME nor ANDROID_SDK_ROOT is set"
+            exit 1
+          fi
+
+          if [ -d "$SDK_ROOT/build-tools/35.0.0" ]; then
+            BUILD_TOOLS="$SDK_ROOT/build-tools/35.0.0"
+          else
+            BUILD_TOOLS=$(ls -d "$SDK_ROOT"/build-tools/* | sort -V | tail -n 1)
+          fi
+          AAPT2="$BUILD_TOOLS/aapt2"
+          APKSIGNER="$BUILD_TOOLS/apksigner"
+          echo "Resolved BUILD_TOOLS: $BUILD_TOOLS"
+
+          if [ ! -x "$AAPT2" ]; then
+            echo "::error::FAIL [3/7]: aapt2 is missing or not executable at $AAPT2"
+            exit 1
+          fi
+          if [ ! -x "$APKSIGNER" ]; then
+            echo "::error::FAIL [3/7]: apksigner is missing or not executable at $APKSIGNER"
+            exit 1
+          fi
+
+          BADGING=$("$AAPT2" dump badging "$APK")
+          echo "--- Release aapt2 dump badging (first 10 lines) ---"
+          head -n 10 <<< "$BADGING"
+          echo "---------------------------------------------------"
+
+          echo "=== [4/7] Verifying Release Package ID ==="
+          if grep -Fq "package: name='com.silvergrain.studio'" <<< "$BADGING"; then
+            echo "PASS: Package ID matches com.silvergrain.studio"
+          else
+            echo "::error::FAIL [4/7]: Expected package name 'com.silvergrain.studio' not found in Release badging output"
+            grep -E "^package:" <<< "$BADGING" || true
+            FAILED=1
+          fi
+
+          echo "=== [5/7] Verifying Release Version Metadata (versionCode=1, versionName=1.0.0) ==="
+          if grep -Eq "(^|[[:space:]])versionCode='1'([[:space:]]|$)" <<< "$BADGING"; then
+            echo "PASS: versionCode matches 1 (versionCode:'1')"
+          else
+            echo "::error::FAIL [5/7]: Expected versionCode '1' not found in Release badging output"
+            grep -E "^package:" <<< "$BADGING" || true
+            FAILED=1
+          fi
+
+          if grep -Eq "(^|[[:space:]])versionName='1\.0\.0'([[:space:]]|$)" <<< "$BADGING"; then
+            echo "PASS: versionName matches 1.0.0 (versionName:'1.0.0')"
+          else
+            echo "::error::FAIL [5/7]: Expected versionName '1.0.0' not found in Release badging output"
+            grep -E "^package:" <<< "$BADGING" || true
+            FAILED=1
+          fi
+
+          echo "=== [6/7] Verifying Release SDK Metadata (minSdk=21, targetSdk=35) ==="
+          if grep -Eq "(^|[[:space:]])minSdkVersion:'21'([[:space:]]|$)" <<< "$BADGING"; then
+            echo "PASS: minSdkVersion matches 21 (minSdkVersion:'21')"
+          else
+            echo "::error::FAIL [6/7]: Expected minSdkVersion 21 (minSdkVersion:'21') not found in Release badging output"
+            grep -E "minSdkVersion|sdkVersion" <<< "$BADGING" || true
+            FAILED=1
+          fi
+
+          if grep -Eq "(^|[[:space:]])targetSdkVersion:'35'([[:space:]]|$)" <<< "$BADGING"; then
+            echo "PASS: targetSdkVersion matches 35 (targetSdkVersion:'35')"
+          else
+            echo "::error::FAIL [6/7]: Expected targetSdkVersion 35 (targetSdkVersion:'35') not found in Release badging output"
+            grep -E "targetSdkVersion" <<< "$BADGING" || true
+            FAILED=1
+          fi
+
+          echo "=== [7/7] Verifying Release APK Signature Status ==="
+          if [ "${RELEASE_SIGNED:-false}" = "true" ]; then
+            if "$APKSIGNER" verify --verbose --print-certs "$APK"; then
+              echo "PASS: Release APK is SIGNED and signature verified successfully"
+            else
+              APKSIGNER_EXIT=$?
+              echo "::error::FAIL [7/7]: apksigner verify failed on Release APK with exit code ${APKSIGNER_EXIT}"
+              FAILED=1
+            fi
+          else
+            if [[ "$APK" == *"-unsigned.apk" ]]; then
+              echo "INFO: Release APK is UNSIGNED (GitHub signing secrets not configured). Signature check skipped; APK retains '-unsigned' filename and is NOT labeled as signed."
+            else
+              echo "::error::FAIL [7/7]: Unsigned Release APK must not omit '-unsigned' in its filename"
+              FAILED=1
+            fi
+          fi
+
+          if [ "$FAILED" -ne 0 ]; then
+            echo "::error::One or more Release APK verification checks failed (see FAIL messages above)."
+            exit 1
+          fi
+
+          echo "apk_path=android-project/${APK}" >> "$GITHUB_OUTPUT"
+          echo "ALL RELEASE APK VERIFICATION CHECKS PASSED (${SIGNING_LABEL})."
+
+          {
+            echo "### Android APK Build & Verification Summary"
+            echo "| Variant | File | Size (bytes) | Signing Status |"
+            echo "| --- | --- | --- | --- |"
+            echo "| Debug | \`app-debug.apk\` | $(stat -c%s app/build/outputs/apk/debug/app-debug.apk) | SIGNED (Debug V1+V2, verified) |"
+            echo "| Release | \`$(basename "$APK")\` | ${SIZE} | ${SIGNING_LABEL} |"
+          } >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Upload Release APK Artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: silvergrain-release-apk
+          path: ${{ steps.verify-release.outputs.apk_path }}
+          if-no-files-found: error
+
+      - name: Clean Up Temporary Release Keystore
+        if: always()
+        run: rm -f "${RUNNER_TEMP}/silvergrain-release.keystore"
 
       - name: Upload Diagnostic Reports on Failure
         if: failure()
