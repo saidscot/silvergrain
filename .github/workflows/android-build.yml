@@ -84,6 +84,7 @@ jobs:
         run: gradle :app:assembleDebug --stacktrace --no-daemon
 
       - name: Verify Debug APK Integrity & Metadata
+        id: verify-debug
         run: |
           set -euo pipefail
           APK="app/build/outputs/apk/debug/app-debug.apk"
@@ -140,11 +141,11 @@ jobs:
           head -n 10 <<< "$BADGING"
           echo "-------------------------------------------"
 
-          echo "=== [4/6] Verifying Package ID ==="
-          if grep -Fq "package: name='com.silvergrain.studio'" <<< "$BADGING"; then
-            echo "PASS: Package ID matches com.silvergrain.studio"
+          echo "=== [4/6] Verifying Debug Package ID (com.silvergrain.studio.debug) ==="
+          if grep -Fq "package: name='com.silvergrain.studio.debug'" <<< "$BADGING"; then
+            echo "PASS: Debug Package ID matches com.silvergrain.studio.debug"
           else
-            echo "::error::FAIL [4/6]: Expected package name 'com.silvergrain.studio' not found in badging output"
+            echo "::error::FAIL [4/6]: Expected Debug package name 'com.silvergrain.studio.debug' not found in badging output"
             grep -E "^package:" <<< "$BADGING" || true
             FAILED=1
           fi
@@ -166,11 +167,17 @@ jobs:
             FAILED=1
           fi
 
-          echo "=== [6/6] Verifying Debug APK Signature (apksigner verify --verbose --print-certs) ==="
-          if "$APKSIGNER" verify --verbose --print-certs "$APK"; then
+          echo "=== [6/6] Verifying Debug APK Signature & Certificate SHA-256 ==="
+          DEBUG_CERT_SHA256="UNKNOWN"
+          if DEBUG_APKSIGNER_OUT=$("$APKSIGNER" verify --verbose --print-certs "$APK" 2>&1); then
+            echo "$DEBUG_APKSIGNER_OUT"
+            DEBUG_CERT_SHA256=$(grep -m1 "Signer #1 certificate SHA-256 digest:" <<< "$DEBUG_APKSIGNER_OUT" | awk -F': ' '{print $2}' | tr -d '[:space:]' || true)
+            DEBUG_CERT_SHA256="${DEBUG_CERT_SHA256:-UNKNOWN}"
+            echo "Debug Signing Certificate SHA-256: ${DEBUG_CERT_SHA256}"
             echo "PASS: Debug APK signature verified successfully"
           else
             APKSIGNER_EXIT=$?
+            echo "$DEBUG_APKSIGNER_OUT"
             echo "::error::FAIL [6/6]: apksigner verify failed with exit code ${APKSIGNER_EXIT}"
             FAILED=1
           fi
@@ -179,6 +186,8 @@ jobs:
             echo "::error::One or more Debug APK verification checks failed (see FAIL messages above)."
             exit 1
           fi
+
+          echo "cert_sha256=${DEBUG_CERT_SHA256}" >> "$GITHUB_OUTPUT"
           echo "ALL 6 DEBUG APK VERIFICATION CHECKS PASSED."
 
       - name: Upload Debug APK Artifact
@@ -238,6 +247,7 @@ jobs:
         id: verify-release
         env:
           RELEASE_SIGNED: ${{ steps.release-signing.outputs.signed }}
+          DEBUG_CERT_SHA256: ${{ steps.verify-debug.outputs.cert_sha256 }}
         run: |
           set -euo pipefail
           FAILED=0
@@ -345,17 +355,31 @@ jobs:
             FAILED=1
           fi
 
-          echo "=== [7/7] Verifying Release APK Signature Status ==="
+          echo "=== [7/7] Verifying Release APK Signature Status & Certificate SHA-256 ==="
+          RELEASE_CERT_SHA256="UNSIGNED (no signing certificate)"
           if [ "${RELEASE_SIGNED:-false}" = "true" ]; then
-            if "$APKSIGNER" verify --verbose --print-certs "$APK"; then
+            if RELEASE_APKSIGNER_OUT=$("$APKSIGNER" verify --verbose --print-certs "$APK" 2>&1); then
+              echo "$RELEASE_APKSIGNER_OUT"
+              RELEASE_CERT_SHA256=$(grep -m1 "Signer #1 certificate SHA-256 digest:" <<< "$RELEASE_APKSIGNER_OUT" | awk -F': ' '{print $2}' | tr -d '[:space:]' || true)
+              RELEASE_CERT_SHA256="${RELEASE_CERT_SHA256:-UNKNOWN}"
+              echo "Debug Signing Certificate SHA-256:   ${DEBUG_CERT_SHA256:-UNKNOWN}"
+              echo "Release Signing Certificate SHA-256: ${RELEASE_CERT_SHA256}"
+              if [ -n "${DEBUG_CERT_SHA256:-}" ] && [ "$RELEASE_CERT_SHA256" = "$DEBUG_CERT_SHA256" ]; then
+                echo "::warning::Release APK shares the same signing certificate SHA-256 as Debug APK."
+              else
+                echo "Certificate Comparison: Debug and Release use distinct signing certificates (expected)."
+              fi
               echo "PASS: Release APK is SIGNED and signature verified successfully"
             else
               APKSIGNER_EXIT=$?
+              echo "$RELEASE_APKSIGNER_OUT"
               echo "::error::FAIL [7/7]: apksigner verify failed on Release APK with exit code ${APKSIGNER_EXIT}"
               FAILED=1
             fi
           else
             if [[ "$APK" == *"-unsigned.apk" ]]; then
+              echo "Debug Signing Certificate SHA-256:   ${DEBUG_CERT_SHA256:-UNKNOWN}"
+              echo "Release Signing Certificate SHA-256: ${RELEASE_CERT_SHA256}"
               echo "INFO: Release APK is UNSIGNED (GitHub signing secrets not configured). Signature check skipped; APK retains '-unsigned' filename and is NOT labeled as signed."
             else
               echo "::error::FAIL [7/7]: Unsigned Release APK must not omit '-unsigned' in its filename"
@@ -369,14 +393,15 @@ jobs:
           fi
 
           echo "apk_path=android-project/${APK}" >> "$GITHUB_OUTPUT"
+          echo "cert_sha256=${RELEASE_CERT_SHA256}" >> "$GITHUB_OUTPUT"
           echo "ALL RELEASE APK VERIFICATION CHECKS PASSED (${SIGNING_LABEL})."
 
           {
             echo "### Android APK Build & Verification Summary"
-            echo "| Variant | File | Size (bytes) | Signing Status |"
-            echo "| --- | --- | --- | --- |"
-            echo "| Debug | \`app-debug.apk\` | $(stat -c%s app/build/outputs/apk/debug/app-debug.apk) | SIGNED (Debug V1+V2, verified) |"
-            echo "| Release | \`$(basename "$APK")\` | ${SIZE} | ${SIGNING_LABEL} |"
+            echo "| Variant | Package ID | File | Size (bytes) | Signing Status | Certificate SHA-256 |"
+            echo "| --- | --- | --- | --- | --- | --- |"
+            echo "| Debug | \`com.silvergrain.studio.debug\` | \`app-debug.apk\` | $(stat -c%s app/build/outputs/apk/debug/app-debug.apk) | SIGNED (Debug V1+V2, verified) | \`${DEBUG_CERT_SHA256:-UNKNOWN}\` |"
+            echo "| Release | \`com.silvergrain.studio\` | \`$(basename "$APK")\` | ${SIZE} | ${SIGNING_LABEL} | \`${RELEASE_CERT_SHA256}\` |"
           } >> "$GITHUB_STEP_SUMMARY"
 
       - name: Upload Release APK Artifact
