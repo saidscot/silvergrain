@@ -12,6 +12,7 @@ import com.silvergrain.studio.export.ExportFormat
 import com.silvergrain.studio.export.LocalImageExporter
 import com.silvergrain.studio.filters.FilterBlender
 import com.silvergrain.studio.filters.UnifiedFilterRegistry
+import com.silvergrain.studio.imageprocessing.BitmapDecodeCache
 import com.silvergrain.studio.imageprocessing.LocalBitmapEngine
 import com.silvergrain.studio.presets.BuiltinPresetCatalog
 import kotlinx.coroutines.Dispatchers
@@ -90,16 +91,18 @@ class EditorViewModel : ViewModel() {
                 exportError = null
             )
 
-            val sampled = LocalBitmapEngine.decodeSampledBitmap(
+            val decodeOutcome = LocalBitmapEngine.decodeSampledBitmapWithOutcome(
                 resolver = appContext.contentResolver,
                 uri = uri,
                 maxEdgePx = maxPreviewEdge
             )
+            val sampled = decodeOutcome.bitmap
 
             if (sampled == null) {
                 _uiState.value = _uiState.value.copy(
                     isLoadingPhoto = false,
-                    loadError = "Could not load the selected image. Verify the file format (JPEG, PNG, WebP) and permissions."
+                    loadError = decodeOutcome.errorMessage
+                        ?: "Could not load the selected image. Verify the file format (JPEG, PNG, WebP) and permissions."
                 )
                 return@launch
             }
@@ -134,13 +137,7 @@ class EditorViewModel : ViewModel() {
             undoStack.addLast(initialSnapshot)
 
             val effective = initialSnapshot.effectiveParameters()
-            val rendered = if (effective == EditParameters()) {
-                sampled
-            } else {
-                withContext(Dispatchers.Default) {
-                    CreativeEffectsEngine.applyOpticalEffectsAndTransform(sampled, effective)
-                }
-            }
+            val rendered = renderPreviewSafely(sampled, effective)
 
             _uiState.value = EditorUiState(
                 sourceUri = uri,
@@ -340,17 +337,29 @@ class EditorViewModel : ViewModel() {
         renderJob = viewModelScope.launch {
             if (debounceMs > 0L) delay(debounceMs)
             _uiState.value = _uiState.value.copy(isRendering = true)
-            val rendered = if (effective == EditParameters()) {
-                base
-            } else {
-                withContext(Dispatchers.Default) {
-                    CreativeEffectsEngine.applyOpticalEffectsAndTransform(base, effective)
-                }
-            }
+            val rendered = renderPreviewSafely(base, effective)
             _uiState.value = _uiState.value.copy(
                 previewBitmap = rendered,
                 isRendering = false
             )
+        }
+    }
+
+    private suspend fun renderPreviewSafely(base: Bitmap, effective: EditParameters): Bitmap {
+        if (effective == EditParameters()) return base
+        return try {
+            withContext(Dispatchers.Default) {
+                CreativeEffectsEngine.applyOpticalEffectsAndTransform(base, effective)
+            }
+        } catch (_: OutOfMemoryError) {
+            BitmapDecodeCache.trimOnLowMemory()
+            try {
+                withContext(Dispatchers.Default) {
+                    CreativeEffectsEngine.applyOpticalEffectsAndTransform(base, effective)
+                }
+            } catch (_: OutOfMemoryError) {
+                base
+            }
         }
     }
 

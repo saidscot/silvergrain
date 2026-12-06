@@ -238,16 +238,20 @@ private fun SilvergrainRootNav(editorViewModel: EditorViewModel) {
         navController.navigate("editor") { launchSingleTop = true }
     }
 
-    // Android System Photo Picker (no broad storage permission required)
+    // Android System Photo Picker (temporary read permission granted automatically; persistable if backed by SAF)
     val photoPickerLauncher = rememberLauncherForActivityResult(
         ActivityResultContracts.PickVisualMedia()
     ) { uri ->
         if (uri != null) {
-            runCatching {
+            try {
                 context.contentResolver.takePersistableUriPermission(
                     uri,
                     Intent.FLAG_GRANT_READ_URI_PERMISSION
                 )
+            } catch (_: SecurityException) {
+                // System Photo Picker grants temporary session read access without persistable flags.
+            } catch (_: UnsupportedOperationException) {
+                // Provider does not support persistable permissions.
             }
             openUriInEditor(uri)
         } else {
@@ -255,20 +259,36 @@ private fun SilvergrainRootNav(editorViewModel: EditorViewModel) {
         }
     }
 
-    // Compatible document picker fallback for older devices without Photo Picker backport
+    // Document picker fallback & explicit File Manager picker (supports persistable URI read access)
     val documentFallbackLauncher = rememberLauncherForActivityResult(
         ActivityResultContracts.OpenDocument()
     ) { uri ->
         if (uri != null) {
-            runCatching {
+            try {
                 context.contentResolver.takePersistableUriPermission(
                     uri,
                     Intent.FLAG_GRANT_READ_URI_PERMISSION
                 )
+            } catch (_: SecurityException) {
+                // Some providers issue non-persistable session grants; read access still holds for this session.
+            } catch (_: UnsupportedOperationException) {
+                // Provider does not support persistable permissions.
             }
             openUriInEditor(uri)
         } else {
             scope.launch { snackbarHostState.showSnackbar("Photo selection cancelled.") }
+        }
+    }
+
+    fun launchFileManagerImport() {
+        try {
+            documentFallbackLauncher.launch(arrayOf("image/*"))
+        } catch (t: Throwable) {
+            scope.launch {
+                snackbarHostState.showSnackbar(
+                    t.localizedMessage ?: "Unable to open the system file manager."
+                )
+            }
         }
     }
 
@@ -279,14 +299,10 @@ private fun SilvergrainRootNav(editorViewModel: EditorViewModel) {
                     PickVisualMediaRequest(ActivityResultContracts.PickVisualMedia.ImageOnly)
                 )
             } else {
-                documentFallbackLauncher.launch(arrayOf("image/jpeg", "image/png", "image/webp", "image/*"))
+                documentFallbackLauncher.launch(arrayOf("image/*"))
             }
-        } catch (t: Throwable) {
-            scope.launch {
-                snackbarHostState.showSnackbar(
-                    t.localizedMessage ?: "Unable to open the system photo picker."
-                )
-            }
+        } catch (_: Throwable) {
+            launchFileManagerImport()
         }
     }
 
@@ -399,6 +415,7 @@ private fun SilvergrainRootNav(editorViewModel: EditorViewModel) {
                     sessionUris = recentSessionUris,
                     hasDeviceLibraryPerm = hasGalleryPerm,
                     onImportPhoto = { launchSystemPhotoImport() },
+                    onImportFromFiles = { launchFileManagerImport() },
                     onRequestDeviceLibraryPerm = { galleryPermLauncher.launch(mediaReadPermission) },
                     onSelectPhoto = { uri -> openUriInEditor(uri) }
                 )
@@ -869,6 +886,7 @@ private fun GalleryHubScreen(
     sessionUris: List<Uri>,
     hasDeviceLibraryPerm: Boolean,
     onImportPhoto: () -> Unit,
+    onImportFromFiles: () -> Unit,
     onRequestDeviceLibraryPerm: () -> Unit,
     onSelectPhoto: (Uri) -> Unit
 ) {
@@ -899,21 +917,37 @@ private fun GalleryHubScreen(
     ) {
         SilvergrainBrandHeader(subtitle = "Device Gallery & Photo Import")
 
-        // Primary Permissionless System Photo Picker Action
-        Button(
-            onClick = onImportPhoto,
-            modifier = Modifier
-                .fillMaxWidth()
-                .height(48.dp),
-            shape = RoundedCornerShape(10.dp),
-            colors = ButtonDefaults.buttonColors(
-                containerColor = Color(0xFF7D9A83),
-                contentColor = Color(0xFF0E1310)
-            )
+        // Permissionless System Photo Picker + Document/File Manager Import Actions
+        Row(
+            modifier = Modifier.fillMaxWidth(),
+            horizontalArrangement = Arrangement.spacedBy(10.dp)
         ) {
-            Icon(Icons.Outlined.AddPhotoAlternate, contentDescription = null, modifier = Modifier.size(18.dp))
-            Spacer(modifier = Modifier.width(8.dp))
-            Text("Import Photo from Device", fontWeight = FontWeight.SemiBold)
+            Button(
+                onClick = onImportPhoto,
+                modifier = Modifier
+                    .weight(1.35f)
+                    .height(48.dp),
+                shape = RoundedCornerShape(10.dp),
+                colors = ButtonDefaults.buttonColors(
+                    containerColor = Color(0xFF7D9A83),
+                    contentColor = Color(0xFF0E1310)
+                )
+            ) {
+                Icon(Icons.Outlined.AddPhotoAlternate, contentDescription = null, modifier = Modifier.size(18.dp))
+                Spacer(modifier = Modifier.width(6.dp))
+                Text("Photo Picker", fontWeight = FontWeight.SemiBold, maxLines = 1)
+            }
+            OutlinedButton(
+                onClick = onImportFromFiles,
+                modifier = Modifier
+                    .weight(1f)
+                    .height(48.dp),
+                shape = RoundedCornerShape(10.dp)
+            ) {
+                Icon(Icons.Outlined.FolderOpen, contentDescription = null, tint = Color(0xFFF1F0E8), modifier = Modifier.size(18.dp))
+                Spacer(modifier = Modifier.width(6.dp))
+                Text("Files", color = Color(0xFFF1F0E8), maxLines = 1)
+            }
         }
 
         if (!hasDeviceLibraryPerm) {

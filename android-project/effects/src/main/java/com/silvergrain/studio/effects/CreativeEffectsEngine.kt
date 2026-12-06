@@ -278,9 +278,26 @@ object CreativeEffectsEngine {
     }
 
     private fun applyOpticalOverlays(out: Bitmap, params: EditParameters) {
+        val wInt = out.width
+        val hInt = out.height
+        val rowBuffer = if (out.hasAlpha() && wInt > 0 && hInt > 0) IntArray(wInt) else null
+        val origAlpha = if (rowBuffer != null) {
+            ByteArray(wInt * hInt).also { alpha ->
+                for (y in 0 until hInt) {
+                    out.getPixels(rowBuffer, 0, wInt, 0, y, wInt, 1)
+                    val offset = y * wInt
+                    for (x in 0 until wInt) {
+                        alpha[offset + x] = (rowBuffer[x] ushr 24).toByte()
+                    }
+                }
+            }
+        } else {
+            null
+        }
+
         val canvas = Canvas(out)
-        val w = out.width.toFloat()
-        val h = out.height.toFloat()
+        val w = wInt.toFloat()
+        val h = hInt.toFloat()
 
         // Vignette overlay
         if (params.vignette < -0.5f) {
@@ -332,6 +349,18 @@ object CreativeEffectsEngine {
                 )
             }
             canvas.drawRect(0f, 0f, w, h, leakPaint)
+        }
+
+        if (origAlpha != null && rowBuffer != null) {
+            for (y in 0 until hInt) {
+                out.getPixels(rowBuffer, 0, wInt, 0, y, wInt, 1)
+                val offset = y * wInt
+                for (x in 0 until wInt) {
+                    val a = origAlpha[offset + x].toInt() and 0xFF
+                    rowBuffer[x] = if (a == 0) 0 else (a shl 24) or (rowBuffer[x] and 0x00FFFFFF)
+                }
+                out.setPixels(rowBuffer, 0, wInt, 0, y, wInt, 1)
+            }
         }
     }
 

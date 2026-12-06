@@ -60,9 +60,15 @@ class LocalImageExporter(private val context: Context) {
         var base: Bitmap? = null
         var processed: Bitmap? = null
         try {
-            base = LocalBitmapEngine.decodeSampledBitmap(context.contentResolver, sourceUri, maxEdgePx)
+            val decodeOutcome = LocalBitmapEngine.decodeSampledBitmapWithOutcome(
+                resolver = context.contentResolver,
+                uri = sourceUri,
+                maxEdgePx = maxEdgePx
+            )
+            base = decodeOutcome.bitmap
                 ?: return@withContext ExportOutcome(
-                    errorMessage = "Unable to decode the source photo for export. Check that the file still exists."
+                    errorMessage = decodeOutcome.errorMessage
+                        ?: "Unable to decode the source photo for export. Check that the file still exists."
                 )
 
             processed = CreativeEffectsEngine.applyOpticalEffectsAndTransform(base, params)
