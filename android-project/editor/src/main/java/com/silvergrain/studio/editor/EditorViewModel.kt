@@ -290,13 +290,14 @@ class EditorViewModel : ViewModel() {
                 format = format,
                 jpegQuality = quality
             )
-            if (outcome.isSuccess && outcome.uri != null) {
+            val exportedUri = outcome.uri
+            if (outcome.isSuccess && exportedUri != null) {
                 _uiState.value = _uiState.value.copy(
                     isExporting = false,
-                    exportResultUri = outcome.uri,
+                    exportResultUri = exportedUri,
                     exportMessage = "Saved ${outcome.displayName} (${outcome.width}×${outcome.height}) to Gallery"
                 )
-                onExportSuccess(outcome.uri)
+                onExportSuccess(exportedUri)
             } else {
                 _uiState.value = _uiState.value.copy(
                     isExporting = false,
