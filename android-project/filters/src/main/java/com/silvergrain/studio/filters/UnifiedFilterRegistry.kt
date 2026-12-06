@@ -69,6 +69,8 @@ object FilterBlender {
             contrast = base.contrast + filter.contrast * t,
             highlights = base.highlights + filter.highlights * t,
             shadows = base.shadows + filter.shadows * t,
+            whites = base.whites + filter.whites * t,
+            blacks = base.blacks + filter.blacks * t,
             temperature = base.temperature + filter.temperature * t,
             tint = base.tint + filter.tint * t,
             saturation = if (filter.monochrome) {
@@ -77,10 +79,18 @@ object FilterBlender {
                 base.saturation + filter.saturation * t
             },
             vibrance = base.vibrance + filter.vibrance * t,
+            sharpness = base.sharpness + filter.sharpness * t,
             clarity = base.clarity + filter.clarity * t,
+            dehaze = base.dehaze + filter.dehaze * t,
             filmGrain = base.filmGrain + filter.filmGrain * t,
             vignette = base.vignette + filter.vignette * t,
             glow = base.glow + filter.glow * t,
+            splitHighlightHue = if (filter.splitHighlightSat > 0f) filter.splitHighlightHue else base.splitHighlightHue,
+            splitHighlightSat = base.splitHighlightSat + filter.splitHighlightSat * t,
+            splitShadowHue = if (filter.splitShadowSat > 0f) filter.splitShadowHue else base.splitShadowHue,
+            splitShadowSat = base.splitShadowSat + filter.splitShadowSat * t,
+            lightLeakStyle = if (filter.lightLeakIntensity > 0f) filter.lightLeakStyle else base.lightLeakStyle,
+            lightLeakIntensity = base.lightLeakIntensity + filter.lightLeakIntensity * t,
             monochrome = filter.monochrome && t >= 0.99f
         )
     }

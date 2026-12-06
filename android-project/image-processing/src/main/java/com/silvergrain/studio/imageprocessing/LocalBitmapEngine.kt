@@ -16,40 +16,66 @@ import kotlin.math.roundToInt
 object LocalBitmapEngine {
 
     /**
-     * Decodes a memory-bounded proxy bitmap using inSampleSize so editing large 48MP+
-     * photographs never triggers OutOfMemoryError on constrained RAM devices.
+     * Decodes a memory-bounded, EXIF-oriented bitmap supporting JPEG, PNG, and WebP
+     * from any ContentResolver URI (System Photo Picker, MediaStore, DocumentProvider).
      */
     suspend fun decodeSampledBitmap(
         resolver: ContentResolver,
         uri: Uri,
         maxEdgePx: Int = 1440
     ): Bitmap? = withContext(Dispatchers.IO) {
-        val boundsOpts = BitmapFactory.Options().apply { inJustDecodeBounds = true }
-        resolver.openInputStream(uri)?.use { BitmapFactory.decodeStream(it, null, boundsOpts) }
-        if (boundsOpts.outWidth <= 0 || boundsOpts.outHeight <= 0) return@withContext null
+        runCatching {
+            val boundsOpts = BitmapFactory.Options().apply { inJustDecodeBounds = true }
+            resolver.openInputStream(uri)?.use { BitmapFactory.decodeStream(it, null, boundsOpts) }
+                ?: return@withContext null
+            if (boundsOpts.outWidth <= 0 || boundsOpts.outHeight <= 0) return@withContext null
 
-        var sampleSize = 1
-        val maxDim = max(boundsOpts.outWidth, boundsOpts.outHeight)
-        while (maxDim / sampleSize > maxEdgePx * 2) {
-            sampleSize *= 2
-        }
+            var sampleSize = 1
+            val maxDim = max(boundsOpts.outWidth, boundsOpts.outHeight)
+            while (maxDim / (sampleSize * 2) >= maxEdgePx) {
+                sampleSize *= 2
+            }
 
-        val decodeOpts = BitmapFactory.Options().apply {
-            inSampleSize = sampleSize
-            inPreferredConfig = Bitmap.Config.ARGB_8888
-        }
-        val raw = resolver.openInputStream(uri)?.use {
-            BitmapFactory.decodeStream(it, null, decodeOpts)
-        } ?: return@withContext null
+            val decodeOpts = BitmapFactory.Options().apply {
+                inSampleSize = sampleSize
+                inPreferredConfig = Bitmap.Config.ARGB_8888
+            }
+            val raw = resolver.openInputStream(uri)?.use {
+                BitmapFactory.decodeStream(it, null, decodeOpts)
+            } ?: return@withContext null
 
-        val orientation = resolver.openInputStream(uri)?.use { stream ->
-            ExifInterface(stream).getAttributeInt(
-                ExifInterface.TAG_ORIENTATION,
-                ExifInterface.ORIENTATION_NORMAL
-            )
-        } ?: ExifInterface.ORIENTATION_NORMAL
+            val orientation = runCatching {
+                resolver.openInputStream(uri)?.use { stream ->
+                    ExifInterface(stream).getAttributeInt(
+                        ExifInterface.TAG_ORIENTATION,
+                        ExifInterface.ORIENTATION_NORMAL
+                    )
+                } ?: ExifInterface.ORIENTATION_NORMAL
+            }.getOrDefault(ExifInterface.ORIENTATION_NORMAL)
 
-        applyExifOrientation(raw, orientation)
+            val oriented = applyExifOrientation(raw, orientation)
+            constrainMaxEdge(oriented, maxEdgePx)
+        }.getOrNull()
+    }
+
+    /**
+     * Decodes a lightweight square-friendly thumbnail for Gallery grids and Camera preview chips.
+     */
+    suspend fun decodeThumbnail(
+        resolver: ContentResolver,
+        uri: Uri,
+        maxEdgePx: Int = 280
+    ): Bitmap? = decodeSampledBitmap(resolver, uri, maxEdgePx)
+
+    private fun constrainMaxEdge(bitmap: Bitmap, maxEdgePx: Int): Bitmap {
+        val currentMax = max(bitmap.width, bitmap.height)
+        if (currentMax <= maxEdgePx || maxEdgePx <= 0) return bitmap
+        val scale = maxEdgePx.toFloat() / currentMax.toFloat()
+        val targetW = (bitmap.width * scale).roundToInt().coerceAtLeast(1)
+        val targetH = (bitmap.height * scale).roundToInt().coerceAtLeast(1)
+        val scaled = Bitmap.createScaledBitmap(bitmap, targetW, targetH, true)
+        if (scaled != bitmap) bitmap.recycle()
+        return scaled
     }
 
     private fun applyExifOrientation(bitmap: Bitmap, orientation: Int): Bitmap {
@@ -60,6 +86,14 @@ object LocalBitmapEngine {
             ExifInterface.ORIENTATION_ROTATE_270 -> matrix.postRotate(270f)
             ExifInterface.ORIENTATION_FLIP_HORIZONTAL -> matrix.postScale(-1f, 1f)
             ExifInterface.ORIENTATION_FLIP_VERTICAL -> matrix.postScale(1f, -1f)
+            ExifInterface.ORIENTATION_TRANSPOSE -> {
+                matrix.postRotate(90f)
+                matrix.postScale(-1f, 1f)
+            }
+            ExifInterface.ORIENTATION_TRANSVERSE -> {
+                matrix.postRotate(270f)
+                matrix.postScale(-1f, 1f)
+            }
             else -> return bitmap
         }
         val rotated = Bitmap.createBitmap(bitmap, 0, 0, bitmap.width, bitmap.height, matrix, true)
